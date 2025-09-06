@@ -1,3 +1,25 @@
+//! # Redis-Backed Zero-Knowledge Proof Authentication Server
+//! 
+//! This module implements a production-ready gRPC server that provides zero-knowledge proof
+//! authentication using the Chaum-Pedersen protocol with Redis as the persistent storage backend.
+//! 
+//! ## Key Differences from In-Memory Server
+//! 
+//! - **Persistent Storage**: User data survives server restarts
+//! - **Scalability**: Multiple server instances can share the same Redis instance
+//! - **Production Ready**: Suitable for production deployments
+//! - **Distributed Sessions**: Authentication sessions persist across server instances
+//! 
+//! ## Redis Schema
+//! 
+//! - `user:rsession`: Serialized user data (binary format using bincode)
+//! - `username:{username}`: Maps username to user data key
+//! 
+//! ## Data Serialization
+//! 
+//! User data is serialized using bincode for efficient binary storage in Redis.
+//! The `UserInfo` struct is marked with `Serialize` and `Deserialize` traits.
+
 use std::{collections::HashMap, sync::Mutex};
 
 use num_bigint::BigUint;
@@ -18,12 +40,44 @@ use zkp_auth::{
     AuthenticationChallengeResponse, RegisterRequest, RegisterResponse,
 };
 
+/// Redis-backed authentication service implementation.
+/// 
+/// This struct maintains minimal server state, with most data persisted in Redis.
+/// Only active authentication sessions are kept in memory for performance.
+/// 
+/// # Fields
+/// 
+/// * `user_info` - Thread-safe cache for active user sessions (optional optimization)
+/// * `auth_id_to_user` - Mapping from authentication IDs to usernames for active sessions
+/// 
+/// # Production Considerations
+/// 
+/// - Redis connection pooling should be implemented for high-load scenarios
+/// - Consider implementing connection retry logic
+/// - Monitor Redis memory usage and implement appropriate eviction policies
 #[derive(Debug, Default)]
 pub struct AuthImpl {
     pub user_info: Mutex<HashMap<String, UserInfo>>,
     pub auth_id_to_user: Mutex<HashMap<String, String>>,
 }
 
+/// User information structure with Redis serialization support.
+/// 
+/// This structure is identical to the in-memory version but includes
+/// serialization traits for Redis storage. All BigUint fields are
+/// automatically handled by serde's BigUint serialization support.
+/// 
+/// # Serialization
+/// 
+/// The struct is serialized using bincode, which provides:
+/// - Compact binary representation
+/// - Fast serialization/deserialization
+/// - Type safety with serde's derive macros
+/// 
+/// # Fields
+/// 
+/// See the main server documentation for field descriptions.
+/// All fields maintain the same semantics as the in-memory version.
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct UserInfo {
     // registration
@@ -171,6 +225,39 @@ impl Auth for AuthImpl {
     }
 }
 
+/// Saves user information to Redis with binary serialization.
+/// 
+/// This function serializes the UserInfo struct using bincode and stores it in Redis
+/// with two key patterns:
+/// - Direct data storage: `user:rsession` → serialized UserInfo
+/// - Username lookup: `username:{username}` → key reference
+/// 
+/// # Arguments
+/// 
+/// * `user_info` - Complete user information to be stored
+/// 
+/// # Returns
+/// 
+/// * `Ok(())` - Successfully saved to Redis
+/// * `Err(RedisError)` - Redis connection or serialization error
+/// 
+/// # Redis Operations
+/// 
+/// 1. Serializes UserInfo to binary format using bincode
+/// 2. Stores binary data with key `user:rsession`
+/// 3. Creates username → key mapping for efficient lookups
+/// 
+/// # Error Handling
+/// 
+/// - Serialization errors are converted to Redis type errors
+/// - Connection errors are propagated as Redis errors
+/// - All operations are atomic within a single connection
+/// 
+/// # Production Notes
+/// 
+/// - Consider implementing connection pooling for high throughput
+/// - Add retry logic for transient Redis failures
+/// - Monitor Redis memory usage as user data accumulates
 pub fn save_data(user_info: UserInfo) -> RedisResult<()> {
     let redis_client: Client = redis::Client::open("redis://127.0.0.1/")?;
     let mut redis_con: Connection = redis_client.get_connection()?;
@@ -184,6 +271,36 @@ pub fn save_data(user_info: UserInfo) -> RedisResult<()> {
     Ok(()) // ✅ Explicit and correct return
 }
 
+/// Retrieves all user information from Redis.
+/// 
+/// This function scans Redis for all user data keys matching the pattern `user:*`
+/// and deserializes each entry into a UserInfo struct.
+/// 
+/// # Arguments
+/// 
+/// * `con` - Active Redis connection
+/// 
+/// # Returns
+/// 
+/// * `Ok(Vec<UserInfo>)` - Vector of all user information
+/// * `Err(RedisError)` - Redis connection or deserialization error
+/// 
+/// # Performance Considerations
+/// 
+/// - Uses Redis KEYS command which can be slow with large datasets
+/// - Consider implementing pagination for production use
+/// - Alternative: Use Redis SCAN for better performance with large datasets
+/// 
+/// # Usage
+/// 
+/// This function is primarily intended for administrative or debugging purposes.
+/// Production code should avoid scanning all users frequently.
+/// 
+/// ```rust
+/// let mut redis_con = get_redis_connection()?;
+/// let all_users = get_all_users(&mut redis_con)?;
+/// println!("Total registered users: {}", all_users.len());
+/// ```
 pub fn get_all_users(con: &mut redis::Connection) -> RedisResult<Vec<UserInfo>> {
     // Step 1: Find all keys matching pattern
     let keys: Vec<String> = con.keys("user:*")?;
@@ -208,6 +325,49 @@ pub fn get_all_users(con: &mut redis::Connection) -> RedisResult<Vec<UserInfo>> 
     Ok(users)
 }
 
+/// Retrieves user information by username from Redis.
+/// 
+/// This function performs a two-step lookup:
+/// 1. Check if username exists: `username:{username}`
+/// 2. If exists, fetch user data using the referenced key
+/// 
+/// # Arguments
+/// 
+/// * `user_name` - Username to look up
+/// 
+/// # Returns
+/// 
+/// * `Ok(Some(UserInfo))` - User found and data retrieved successfully
+/// * `Ok(None)` - User not found in Redis
+/// * `Err(RedisError)` - Redis connection or deserialization error
+/// 
+/// # Redis Lookup Pattern
+/// 
+/// ```
+/// username:alice → "user:rsession"
+/// user:rsession → <serialized UserInfo>
+/// ```
+/// 
+/// # Performance
+/// 
+/// - O(1) lookup performance for both Redis operations
+/// - Minimal network roundtrips (2 Redis operations)
+/// - Efficient binary deserialization with bincode
+/// 
+/// # Error Handling
+/// 
+/// - Gracefully handles non-existent users (returns None)
+/// - Converts deserialization errors to appropriate Redis errors
+/// - Maintains connection error propagation
+/// 
+/// # Example Usage
+/// 
+/// ```rust
+/// match get_user_by_name("alice")? {
+///     Some(user) => println!("User found: {:?}", user.user_name),
+///     None => println!("User not found"),
+/// }
+/// ```
 pub fn get_user_by_name(user_name: &str) -> RedisResult<Option<UserInfo>> {
 
     let redis_client: Client = redis::Client::open("redis://127.0.0.1/")?;

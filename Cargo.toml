@@ -2,6 +2,26 @@
 name = "zkp-chaum-pedersen"
 version = "1.0.0"
 edition = "2021"
+authors = ["Robby Sitanala <robbysitanala@protonmail.com>"]
+description = "Zero-knowledge proof authentication using the Chaum-Pedersen protocol with gRPC interface"
+license = "MIT"
+repository = "https://github.com/robby1012/RBY-RUST-ZKP"
+homepage = "https://github.com/robby1012/RBY-RUST-ZKP"
+documentation = "https://docs.rs/zkp-chaum-pedersen"
+readme = "README.md"
+keywords = ["cryptography", "zero-knowledge", "authentication", "grpc", "chaum-pedersen"]
+categories = ["cryptography", "authentication", "network-programming"]
+exclude = [
+    "target/*",
+    ".git/*",
+    ".github/*",
+    "docker-compose.yaml",
+    "Dockerfile"
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
